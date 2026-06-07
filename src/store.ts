@@ -12,15 +12,23 @@ export interface StoredItem {
   bytes: Buffer;
   kind: Kind;
   expiresAt: number; // epoch millis
+  /** True when the bytes are an end-to-end-encrypted container the client
+   *  produced with the shared key. The server never holds that key, so for
+   *  these the `bytes` (and, for files, the original filename hidden inside
+   *  them) are opaque ciphertext — only a matching browser can read them. */
+  encrypted: boolean;
 }
 
 /** A live item as the page sees it. `text` is set only for snippets, so the
- *  copy button has the content inline; files carry just a download token. */
+ *  copy button has the content inline; files carry just a download token.
+ *  `encrypted` tells the page to route the value through client-side decrypt
+ *  before copying/saving. */
 export interface LiveItem {
   token: string;
   name: string;
   text?: string;
   secondsRemaining: number;
+  encrypted: boolean;
 }
 
 /**
@@ -67,19 +75,22 @@ export class SecretStore {
     for (const resolve of woken) resolve();
   }
 
-  /** Store a binary file, returning the token it's downloaded with. */
-  putFile(name: string, contentType: string | undefined, bytes: Buffer): string {
-    return this.put({ name, contentType, bytes, kind: "file", expiresAt: this.now() + TTL_MS });
+  /** Store a binary file, returning the token it's downloaded with. When
+   *  `encrypted`, the bytes are a client-built encrypted container. */
+  putFile(name: string, contentType: string | undefined, bytes: Buffer, encrypted = false): string {
+    return this.put({ name, contentType, bytes, kind: "file", expiresAt: this.now() + TTL_MS, encrypted });
   }
 
-  /** Store a text snippet, returning its token. */
-  putText(text: string): string {
+  /** Store a text snippet, returning its token. When `encrypted`, `text` is the
+   *  base64 of a client-built encrypted container, not readable plaintext. */
+  putText(text: string, encrypted = false): string {
     return this.put({
       name: "Tekst",
       contentType: "text/plain; charset=utf-8",
       bytes: Buffer.from(text, "utf8"),
       kind: "text",
       expiresAt: this.now() + TTL_MS,
+      encrypted,
     });
   }
 
@@ -115,6 +126,7 @@ export class SecretStore {
           name: item.name,
           text: item.kind === "text" ? item.bytes.toString("utf8") : undefined,
           secondsRemaining: Math.max(0, Math.floor((item.expiresAt - now) / 1000)),
+          encrypted: item.encrypted,
         });
       }
     }
