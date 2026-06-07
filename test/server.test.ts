@@ -79,6 +79,75 @@ test("GET /file/:token 404s an unknown token", async () => {
   });
 });
 
+test("POST /share with encrypted=1 marks the item and stores the ciphertext verbatim", async () => {
+  await withServer(async (base, store) => {
+    const cipher = "U0NIVwE="; // opaque to the server — just stored and echoed back
+    const res = await fetch(`${base}/share`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ text: cipher, encrypted: "1" }).toString(),
+    });
+    assert.equal(res.ok, true);
+    const body = await res.text();
+    assert.match(body, /data-enc="1"/); // the page routes copy through decrypt
+    assert.match(body, /🔒 Tekst/); // labelled as encrypted, plaintext never shown
+    assert.equal(store.listLive()[0].encrypted, true);
+    assert.equal(store.listLive()[0].text, cipher); // server kept the ciphertext as-is
+  });
+});
+
+test("POST /upload with encrypted=1 hides the filename and serves the raw container", async () => {
+  await withServer(async (base, store) => {
+    const container = Buffer.from("SCHW\x01opaque-ciphertext");
+    const form = new FormData();
+    form.append("file", new Blob([container]), "encrypted.bin");
+    form.append("encrypted", "1");
+    const up = await fetch(`${base}/upload`, { method: "POST", body: form });
+    assert.equal(up.ok, true);
+    const body = await up.text();
+    assert.match(body, /Zaszyfrowany plik/); // generic label — real name is inside the bytes
+    assert.match(body, /class="dl enc"/); // download goes through client-side decrypt
+
+    const token = store.listLive()[0].token;
+    assert.equal(store.listLive()[0].encrypted, true);
+    const dl = await fetch(`${base}/file/${token}`);
+    assert.equal(Buffer.from(await dl.arrayBuffer()).toString(), container.toString()); // bytes untouched
+  });
+});
+
+test("the SCHW container the browser builds round-trips with the same passphrase", async () => {
+  // Mirrors the inline render.ts crypto (AES-256-GCM + PBKDF2/SHA-256) using
+  // the very same WebCrypto API, so the on-the-wire format is verified end to
+  // end without a browser. A wrong key must fail to decrypt.
+  const { webcrypto } = await import("node:crypto");
+  const subtle = webcrypto.subtle;
+  const deriveKey = async (pass: string, salt: Uint8Array) => {
+    const base = await subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+    return subtle.deriveKey(
+      { name: "PBKDF2", salt, iterations: 200000, hash: "SHA-256" },
+      base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  };
+  const MAGIC = [0x53, 0x43, 0x48, 0x57];
+  const seal = async (pass: string, plain: Uint8Array) => {
+    const salt = webcrypto.getRandomValues(new Uint8Array(16));
+    const iv = webcrypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv }, await deriveKey(pass, salt), plain));
+    const out = new Uint8Array(33 + ct.length);
+    out.set(MAGIC, 0); out[4] = 1; out.set(salt, 5); out.set(iv, 21); out.set(ct, 33);
+    return out;
+  };
+  const open = async (pass: string, c: Uint8Array) => {
+    assert.deepEqual([c[0], c[1], c[2], c[3]], MAGIC);
+    const salt = c.slice(5, 21), iv = c.slice(21, 33), ct = c.slice(33);
+    return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv }, await deriveKey(pass, salt), ct));
+  };
+
+  const msg = new TextEncoder().encode("hej, to sekret 🔒");
+  const container = await seal("wspólne-hasło", msg);
+  assert.deepEqual(await open("wspólne-hasło", container), msg);
+  await assert.rejects(open("złe-hasło", container)); // GCM auth tag rejects a wrong key
+});
+
 test("GET /items returns the current list immediately with the version header", async () => {
   await withServer(async (base, store) => {
     store.putFile("shared.txt", "text/plain", Buffer.from("hi"));

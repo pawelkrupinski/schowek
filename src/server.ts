@@ -58,8 +58,12 @@ export function createApp(store: SecretStore): express.Express {
 
   app.post("/upload", upload.single("file"), (req, res) => {
     const file = req.file;
+    // `encrypted=1` marks a client-encrypted blob: the buffer is an opaque
+    // container the browser built with the shared key, so the real filename is
+    // hidden inside it and only a matching browser can read either back.
+    const encrypted = (req.body as { encrypted?: unknown }).encrypted === "1";
     if (file && file.originalname) {
-      store.putFile(file.originalname, file.mimetype, file.buffer);
+      store.putFile(file.originalname, file.mimetype, file.buffer, encrypted);
       res.redirect(303, "/");
       return;
     }
@@ -67,10 +71,14 @@ export function createApp(store: SecretStore): express.Express {
   });
 
   app.post("/share", (req, res) => {
-    const raw = (req.body as { text?: unknown }).text;
+    const body = req.body as { text?: unknown; encrypted?: unknown };
+    const raw = body.text;
     const text = typeof raw === "string" ? raw.trim() : "";
+    // For encrypted shares `text` is the base64 of a client-built container;
+    // the server stores it verbatim and never sees the plaintext or the key.
+    const encrypted = body.encrypted === "1";
     if (text.length > 0) {
-      store.putText(text);
+      store.putText(text, encrypted);
       res.redirect(303, "/");
       return;
     }

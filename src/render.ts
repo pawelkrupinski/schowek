@@ -1,4 +1,13 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { LiveItem } from "./store";
+
+/** The browser script, inlined into every page. The source lives in
+ *  `client/app.js`; the build obfuscates it into `dist/client/app.js` (this
+ *  file resolves to `dist/src/render.js`, so the sibling is one level up). The
+ *  obfuscation is cosmetic — see client/app.js. Read once at startup; the build
+ *  always produces it before the server or tests import this module. */
+const CLIENT_JS = readFileSync(join(__dirname, "../client/app.js"), "utf8");
 
 /** Escape a value for safe interpolation into HTML text or a double-quoted
  *  attribute. Item names come from uploaded filenames and snippets from the
@@ -28,16 +37,20 @@ export function renderItems(items: LiveItem[]): string {
       it.text !== undefined
         ? `<li class="item">
             <div class="row">
-              <span class="name">Tekst</span>
+              <span class="name">${it.encrypted ? "🔒 Tekst" : "Tekst"}</span>
               <span class="cd" data-left="${it.secondsRemaining}">${it.secondsRemaining} s</span>
-              <button type="button" class="copy" data-text="${esc(it.text)}">📋 Kopiuj</button>
+              <button type="button" class="copy" data-enc="${it.encrypted ? "1" : ""}" data-text="${esc(it.text)}">📋 Kopiuj</button>
             </div>
           </li>`
         : `<li class="item">
             <div class="row">
-              <span class="name">${esc(it.name)}</span>
+              <span class="name">${it.encrypted ? "🔒 Zaszyfrowany plik" : esc(it.name)}</span>
               <span class="cd" data-left="${it.secondsRemaining}">${it.secondsRemaining} s</span>
-              <a class="dl" href="/file/${esc(it.token)}">⬇ Pobierz</a>
+              ${
+                it.encrypted
+                  ? `<button type="button" class="dl enc" data-token="${esc(it.token)}">⬇ Pobierz</button>`
+                  : `<a class="dl" href="/file/${esc(it.token)}">⬇ Pobierz</a>`
+              }
             </div>
           </li>`,
     )
@@ -88,6 +101,17 @@ export function renderPage(items: LiveItem[], error: string | null, version: num
     .pane.on { display: block; }
     .error { background: #fff6f6; color: #a50f1a; border: 1px solid #f3c6ca;
              border-radius: 10px; padding: 12px 14px; font-size: 14px; margin-bottom: 18px; }
+    .key { border: 1px solid #e7e9f0; border-radius: 12px; padding: 14px 16px; margin-bottom: 22px; background: #fafbfd; }
+    .key .keylabel { display: block; font-size: 13px; font-weight: 600; color: #0B0F3A; margin-bottom: 8px; }
+    .key input { width: 100%; padding: 10px 12px; border: 1px solid #d7dbe6; border-radius: 9px;
+                 font: inherit; font-size: 14px; background: #fff; }
+    .key input:focus { outline: none; border-color: #0B0F3A; }
+    .keyactions { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+    .keybtn { padding: 8px 14px; border: 1px solid #0B0F3A; background: #0B0F3A; color: #fff;
+              border-radius: 9px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .keybtn.ghost { background: #fff; color: #6b7280; border-color: #d7dbe6; }
+    .keystatus { font-size: 13px; color: #9aa1b1; font-weight: 600; }
+    .keystatus.on { color: #157347; }
     h2 { font-size: 15px; font-weight: 600; color: #0B0F3A; margin: 30px 0 12px;
          padding-top: 24px; border-top: 1px solid #e7e9f0; }
     ul.items { list-style: none; }
@@ -114,6 +138,16 @@ export function renderPage(items: LiveItem[], error: string | null, version: num
 
     ${errorBlock}
 
+    <div class="key">
+      <label class="keylabel" for="passInput">Klucz szyfrowania (opcjonalny — ten sam po obu stronach)</label>
+      <input type="password" id="passInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="np. wspólne hasło, które znacie tylko wy">
+      <div class="keyactions">
+        <button type="button" id="passSave" class="keybtn">Zapisz klucz</button>
+        <button type="button" id="passClear" class="keybtn ghost">Wyczyść</button>
+        <span class="keystatus" id="passStatus"></span>
+      </div>
+    </div>
+
     <div class="tabs">
       <button type="button" class="on" data-pane="file">Plik</button>
       <button type="button" data-pane="text">Tekst</button>
@@ -137,100 +171,7 @@ export function renderPage(items: LiveItem[], error: string | null, version: num
     <h2>Dostępne</h2>
     <div id="items-region" data-version="${version}">${renderItems(items)}</div>
 
-    <script>
-      // ── Tab switch: file vs text ──────────────────────────────────────────
-      document.querySelectorAll('.tabs button').forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          var pane = btn.getAttribute('data-pane');
-          document.querySelectorAll('.tabs button').forEach(function (b) { b.classList.toggle('on', b === btn); });
-          document.querySelectorAll('.pane').forEach(function (p) { p.classList.toggle('on', p.getAttribute('data-pane') === pane); });
-        });
-      });
-
-      // ── Wklej i udostępnij: read the clipboard and share it in one tap ────
-      // No textarea to fill in — the button grabs the clipboard text and posts
-      // it straight to /share. Clipboard read is browser-gated; on a denial we
-      // just say so (there's nothing to type into by hand).
-      var shareBtn = document.getElementById('shareClipBtn');
-      if (shareBtn) {
-        shareBtn.addEventListener('click', function () {
-          var hint = document.getElementById('pasteHint');
-          if (!navigator.clipboard || !navigator.clipboard.readText) {
-            hint.textContent = 'Przeglądarka nie pozwala odczytać schowka.';
-            return;
-          }
-          navigator.clipboard.readText().then(function (text) {
-            if (!text || !text.trim()) { hint.textContent = 'Schowek jest pusty.'; return; }
-            document.getElementById('textInput').value = text;
-            document.getElementById('textForm').submit();
-          }).catch(function () {
-            hint.textContent = 'Brak dostępu do schowka — sprawdź uprawnienia.';
-          });
-        });
-      }
-
-      // ── Copy a shared snippet to the clipboard ────────────────────────────
-      // The snippet text rides on the button's \`data-text\`; the receiving side
-      // shows only the Kopiuj button, never the content itself. Fall back to a
-      // throwaway off-screen textarea where the async Clipboard API is absent.
-      function copyText(btn) {
-        var text = btn.getAttribute('data-text') || '';
-        var done = function () { var o = btn.textContent; btn.textContent = '✓ Skopiowano'; setTimeout(function () { btn.textContent = o; }, 1500); };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(done).catch(legacyCopy);
-        } else { legacyCopy(); }
-        function legacyCopy() {
-          var ta = document.createElement('textarea');
-          ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-          document.body.appendChild(ta); ta.select();
-          try { document.execCommand('copy'); } catch (e) {}
-          document.body.removeChild(ta); done();
-        }
-      }
-
-      // ── Live list: bind the per-item controls, re-run after every refresh ─
-      var countdownTimers = [];
-      function bindItems() {
-        countdownTimers.forEach(clearInterval);
-        countdownTimers = [];
-        document.querySelectorAll('#items-region .copy').forEach(function (btn) {
-          btn.addEventListener('click', function () { copyText(btn); });
-        });
-        document.querySelectorAll('#items-region .cd').forEach(function (el) {
-          var left = parseInt(el.getAttribute('data-left'), 10);
-          var row = el.closest('.item');
-          var t = setInterval(function () {
-            left -= 1;
-            if (left <= 0) { clearInterval(t); el.textContent = 'wygasł'; row.classList.add('expired'); }
-            else { el.textContent = left + ' s'; }
-          }, 1000);
-          countdownTimers.push(t);
-        });
-      }
-      bindItems();
-
-      // ── Long-poll: the server holds the request until the live set changes
-      // (a new drop, or an expiry) or ~30s pass, then returns the freshly
-      // rendered list + its version. We swap it in, re-bind, and immediately
-      // poll again — so a drop on any device shows up on every open page.
-      var region = document.getElementById('items-region');
-      var version = region.getAttribute('data-version');
-      function poll() {
-        fetch('/items?since=' + encodeURIComponent(version), { headers: { 'Accept': 'text/html' } })
-          .then(function (r) {
-            if (!r.ok) throw new Error('poll status ' + r.status);
-            version = r.headers.get('X-Secret-Version') || version;
-            return r.text();
-          })
-          .then(function (html) {
-            region.innerHTML = html;
-            bindItems();
-            poll();
-          })
-          .catch(function () { setTimeout(poll, 3000); }); // back off on a blip, then resume
-      }
-      poll();
-    </script>
+    <script>${CLIENT_JS}</script>
   </main>
 </body>
 </html>`;
