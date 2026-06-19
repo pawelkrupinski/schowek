@@ -159,6 +159,32 @@ test("GET /items returns the current list immediately with the version header", 
   });
 });
 
+test("aborting an in-flight /items long-poll releases it server-side", { timeout: 10_000 }, async () => {
+  // The client drops its long-poll whenever the tab is hidden/unfocused
+  // (see client/app.js) precisely so the scale-to-zero machine can go idle.
+  // That only works if the server stops holding the request the instant the
+  // socket closes — otherwise the request keeps counting and the machine
+  // stays awake. Prove the disconnect frees it: after an abort, the next
+  // change must not be consumed by the dead request, and a fresh poll still
+  // settles on it.
+  await withServer(async (base, store) => {
+    const v = store.currentVersion;
+    const ac = new AbortController();
+    const aborted = fetch(`${base}/items?since=${v}`, { signal: ac.signal }).catch((e) => e as Error);
+    await delay(100); // let it reach the server and start waiting
+    ac.abort();
+    assert.ok((await aborted) instanceof Error, "the client sees the abort, no body");
+
+    // A drop now lands on a fresh waiter, not the abandoned one.
+    const next = fetch(`${base}/items?since=${store.currentVersion}`);
+    await delay(50);
+    store.putText("dropped after the earlier poll was aborted");
+    const res = await next;
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /dropped after the earlier poll was aborted/);
+  });
+});
+
 test("GET /items hangs until a drop lands, then returns the freshly dropped item", { timeout: 10_000 }, async () => {
   await withServer(async (base, store) => {
     const v = store.currentVersion;

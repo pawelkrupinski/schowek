@@ -239,10 +239,24 @@ bindItems();
 // (a new drop, or an expiry) or ~30s pass, then returns the freshly
 // rendered list + its version. We swap it in, re-bind, and immediately
 // poll again — so a drop on any device shows up on every open page.
+//
+// Because the server holds each request open, an open page keeps one
+// request in flight at all times, which keeps the (single, scale-to-zero)
+// machine awake. So we run the loop only while the page is actually in
+// use — visible AND focused — and drop it otherwise: aborting the
+// in-flight fetch frees the request the server was holding, letting it go
+// idle. Returning to the page resumes the loop with an immediate catch-up
+// fetch, so a hidden/blurred tab is never more than one poll out of date.
 var region = document.getElementById('items-region');
 var version = region.getAttribute('data-version');
+var inFlight = null; // AbortController for the current long-poll, if any
+var retry = null;    // pending back-off reconnect, if any
+var running = false; // is the loop currently meant to be active?
 function poll() {
-  fetch('/items?since=' + encodeURIComponent(version), { headers: { 'Accept': 'text/html' } })
+  if (!running) return;
+  var ac = new AbortController();
+  inFlight = ac;
+  fetch('/items?since=' + encodeURIComponent(version), { headers: { 'Accept': 'text/html' }, signal: ac.signal })
     .then(function (r) {
       if (!r.ok) throw new Error('poll status ' + r.status);
       version = r.headers.get('X-Secret-Version') || version;
@@ -253,6 +267,30 @@ function poll() {
       bindItems();
       poll();
     })
-    .catch(function () { setTimeout(poll, 3000); }); // back off on a blip, then resume
+    .catch(function () {
+      if (ac.signal.aborted) return; // we paused this one; a fresh loop (if any) owns reconnection
+      if (!running) return;
+      retry = setTimeout(poll, 3000); // back off on a blip, then resume
+    });
 }
-poll();
+function startPolling() {
+  if (running) return; // already looping
+  running = true;
+  poll(); // immediate catch-up on (re)entry
+}
+function stopPolling() {
+  running = false;
+  if (retry) { clearTimeout(retry); retry = null; }
+  if (inFlight) { inFlight.abort(); inFlight = null; } // frees the request the server is holding
+}
+// "In use" = the tab is visible AND the window has focus. A backgrounded
+// tab or a blurred window is treated as idle so it stops holding the
+// machine awake; tapping back in resumes live updates at once.
+function syncPolling() {
+  if (document.visibilityState === 'visible' && document.hasFocus()) startPolling();
+  else stopPolling();
+}
+document.addEventListener('visibilitychange', syncPolling);
+window.addEventListener('focus', syncPolling);
+window.addEventListener('blur', syncPolling);
+syncPolling();

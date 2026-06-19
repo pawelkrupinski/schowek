@@ -9,7 +9,9 @@ on restart or expiry.
 - **Text** is shared with one tap ("Wklej i udostępnij" reads the clipboard and
   posts it) and copied back by a button that never displays the content.
 - The list **updates live on every open page** via long-polling — a drop on one
-  device shows up everywhere without a reload.
+  device shows up everywhere without a reload. A tab that's **hidden or
+  unfocused pauses its long-poll** so it stops holding the scale-to-zero
+  machine awake; returning to it catches up at once.
 - **Optional end-to-end encryption.** Type the same key into the box on both
   devices and everything you send is sealed in the browser with AES-256-GCM (key
   derived from the passphrase via PBKDF2). The key lives only in `localStorage`
